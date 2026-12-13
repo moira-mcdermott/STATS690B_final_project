@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 from torch.func import jacfwd, functional_call, vmap, grad
+from functools import partial
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -23,10 +24,10 @@ torch.set_default_dtype(torch.float64)
 def estimate_functional_dim(model, Z):
     params = {k: v.detach() for k, v in model.named_parameters()}
 
-    def f(p, z):  # scalar output for one input z
+    def f(p, z): 
         return functional_call(model, p, (z.unsqueeze(0),)).squeeze()
 
-    per_sample = vmap(grad(f), in_dims=(None, 0))(params, Z)        # name -> (m, *shape)
+    per_sample = vmap(grad(f), in_dims=(None, 0))(params, Z)      
     J = torch.cat([g.reshape(Z.shape[0], -1) for g in per_sample.values()], dim=1)
 
     s = torch.linalg.svdvals(J)
@@ -42,9 +43,12 @@ def functional_dim_max(n0, n, d):
 def _resolve_activation_func(activation_func: str = "relu"):
     activation_funcs = {
         "relu": nn.ReLU,
-        "leaky_relu": nn.LeakyReLU,
+        #"leaky_relu": nn.LeakyReLU,
+        "leaky_relu": partial(nn.LeakyReLU, negative_slope=0.1),
         "tanh": nn.Tanh,
-        "hard_sigmoid": nn.Hardsigmoid,
+        #"hard_sigmoid": nn.Hardsigmoid,
+        #"hard_tanh": nn.Hardtanh(min_val=0.0, max_val=1.0)
+        "hard_tanh": partial(nn.Hardtanh, min_val=0.0, max_val=1.0),
     }
 
     activation_func = activation_func.lower()
@@ -65,7 +69,7 @@ class Net(nn.Module):
         depth: int, 
         hidden_layer_width: int, 
         output_dim: int = 1,
-        activation_func: str = "relu"
+        activation_func: str = "relu",
     ):
         super().__init__()
 
@@ -84,12 +88,25 @@ class Net(nn.Module):
         self.net = nn.Sequential(*layers)
         self.reset_params()
 
-    def reset_params(self, generator=None, bias_std=0.1):
+    def reset_params(self, generator=None, bias_std=0.1, init="he", gain_mult=1.0):
+        """
+        Weights ~ N(0, std^2), biases ~ N(0, bias_std^2).
+          init="he":     std = sqrt(2 / fan_in)
+          init="xavier": std = sqrt(2 / (fan_in + fan_out))
+        gain_mult multiplies the weight std.
+        """
         for m in self.net:
             if isinstance(m, nn.Linear):
-                fan_in = m.in_features
+                fan_in, fan_out = m.in_features, m.out_features
+                if init == "he":
+                    std = (2.0 / fan_in) ** 0.5
+                elif init == "xavier":
+                    std = (2.0 / (fan_in + fan_out)) ** 0.5
+                else:
+                    raise ValueError(f"Unsupported init: {init}. Choose from ['he', 'xavier'].")
+                std *= gain_mult
                 with torch.no_grad():
-                    m.weight.normal_(0.0, (2.0 / fan_in) ** 0.5, generator=generator)
+                    m.weight.normal_(0.0, std, generator=generator)
                     if m.bias is not None:
                         m.bias.normal_(0.0, bias_std, generator=generator)
 
@@ -135,19 +152,21 @@ def plot_functional_dims(
 
     for ax, d in zip(axes, depths):
         inset_list = []
+        spans = []   # (min, max) of each width's cluster, used to find empty gaps
         for w in widths:
             if (d, w) not in results:
                 continue
             n0 = w if input_dim is None else input_dim
             bound = functional_dim_max(n0, w, d)
             vals, frac = _histogram(results[(d, w)])
+            spans.append((min(vals.min(), bound), max(vals.max(), bound)))
 
             ax.bar(vals, frac, width=1.0, color=colors[w], label=str(w), align="center", linewidth=0)
             frac_at_bound = frac[vals == bound].sum()           # 0 if no network attains the bound
             ax.plot(bound, frac_at_bound, "ko", markersize=4, zorder=5)
 
             if vals.max() > bound:
-                print(f"WARNING depth={d} width={w}: rank {vals.max()} exceeds bound {bound} -- check conventions")
+                print(f"WARNING depth={d} width={w}: rank {vals.max()} exceeds bound {bound}")
             if (d, w) in insets:
                 inset_list.append((w, bound, vals, frac))
 
@@ -157,10 +176,19 @@ def plot_functional_dims(
         ax.set_ylim(bottom=0)
         ax.spines[["top", "right"]].set_visible(False)
 
-        # optional zoomed insets near the upper bound
+        # optional zoomed insets near the upper bound, placed in the empty gaps between clusters
+        spans.sort()
+        gaps = [(spans[i][1], spans[i + 1][0]) for i in range(len(spans) - 1)]
         for k, (w, bound, vals, frac) in enumerate(inset_list):
             lo = bound - inset_span * w
-            iax = ax.inset_axes([0.30 + 0.32 * k, 0.40, 0.25, 0.52])
+            if k < len(gaps):
+                g0, g1 = gaps[k]
+                pad = 0.12 * (g1 - g0)
+                # x in data coords, y in axes fraction
+                iax = ax.inset_axes([g0 + pad, 0.40, (g1 - g0) - 2 * pad, 0.52],
+                                    transform=ax.get_xaxis_transform())
+            else:
+                iax = ax.inset_axes([0.30 + 0.32 * k, 0.40, 0.25, 0.52])
             keep = vals >= lo
             iax.bar(vals[keep], frac[keep], width=1.0, color=colors[w], linewidth=0)
             iax.plot(bound, frac[vals == bound].sum(), "ko", markersize=3)
