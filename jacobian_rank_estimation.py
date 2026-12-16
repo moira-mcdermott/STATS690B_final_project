@@ -4,6 +4,7 @@ from torch.func import jacfwd, functional_call, vmap, grad
 from functools import partial
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
 
 
 torch.set_default_dtype(torch.float64)
@@ -35,9 +36,14 @@ def estimate_functional_dim(model, Z):
     return int((s > tol).sum()), s
 
 
-def functional_dim_max(n0, n, d):
+def functional_dim_max(n0, n, d, activation_func="relu"):
     # only for nets with scalar output and no bias on output
-    return (n0*n + (d-2)*n*n + n)
+    n_params = n0*n + (d-2)*n*n + d*n
+    if activation_func in ("relu", "leaky_relu"):
+        return n_params - (d-1)*n   # one scaling symmetry per hidden neuron
+    if activation_func in ("tanh", "hard_tanh"):
+        return n_params             # no scaling symmetry
+    raise ValueError(f"No bound implemented for activation function: {activation_func}")
 
 
 def _resolve_activation_func(activation_func: str = "relu"):
@@ -131,39 +137,49 @@ def plot_functional_dims(
     results,
     input_dim=None,
     insets=None,
-    inset_span=6,
+    inset_span=None,
+    inset_nticks=4,
     title=None,
     figsize=(9, 9),
     save_path=None,
+    activation_func="relu",
 ):
     """
     results   : dict {(depth, width): ranks}
+    activation_func: activation used for these results; sets the upper bound (black dots)
     input_dim : None -> n0 = width (Fig. 6); int -> fixed n0 (Fig. 7)
-    insets    : optional list of (depth, width) panels to zoom in on near the bound
-    inset_span: zoom window = [bound - inset_span*width, bound]
+    insets    : optional (depth, width) clusters to zoom in on, each drawn in the gap next to
+                its cluster. Either a list [(depth, width), ...] to use the default x-range,
+                or a dict {(depth, width): (xmin, xmax)}. 
+    inset_span: length of each inset box, in units of the outer x-axis.
+    inset_nticks: max number of x-tick intervals on each inset (lower = coarser)
     """
     depths = sorted({d for d, _ in results})
     widths = sorted({w for _, w in results})
     colors = {w: PAPER_COLORS[i % len(PAPER_COLORS)] for i, w in enumerate(widths)}
-    insets = set(insets or [])
+    insets = dict(insets) if isinstance(insets, dict) else {key: None for key in (insets or [])}
 
     fig, axes = plt.subplots(len(depths), 1, figsize=figsize, squeeze=False)
     axes = axes[:, 0]
 
     for ax, d in zip(axes, depths):
         inset_list = []
-        spans = []   # (min, max) of each width's cluster, used to find empty gaps
+        spans = []   # (min, max, width) of each cluster, used to find empty gaps
         for w in widths:
             if (d, w) not in results:
                 continue
             n0 = w if input_dim is None else input_dim
-            bound = functional_dim_max(n0, w, d)
+            bound = functional_dim_max(n0, w, d, activation_func)
             vals, frac = _histogram(results[(d, w)])
-            spans.append((min(vals.min(), bound), max(vals.max(), bound)))
+            left_edge = np.quantile(_as_numpy(results[(d, w)]), 0.01)
+            spans.append((min(left_edge, bound), max(vals.max(), bound), w))
 
             ax.bar(vals, frac, width=1.0, color=colors[w], label=str(w), align="center", linewidth=0)
             frac_at_bound = frac[vals == bound].sum()           # 0 if no network attains the bound
-            ax.plot(bound, frac_at_bound, "ko", markersize=4, zorder=5)
+            print(f"depth={d} width={w}: bound={bound}, frac_at_bound={frac_at_bound:.4f}")
+            # ax.plot(bound, frac_at_bound, "ko", markersize=4, zorder=5)
+            ax.plot(bound, frac_at_bound, "o", color=colors[w], markeredgecolor="black",
+                    markersize=5, zorder=5, clip_on=False)
 
             if vals.max() > bound:
                 print(f"WARNING depth={d} width={w}: rank {vals.max()} exceeds bound {bound}")
@@ -173,26 +189,44 @@ def plot_functional_dims(
         ax.set_title(f"Depth {d}", loc="left", fontsize=11)
         ax.set_ylabel("Fraction of networks")
         ax.set_xlabel("Approximate functional dimension")
+        # if d == 6:
+        #     ax.set_ylim(bottom=0, top=0.05)
         ax.set_ylim(bottom=0)
         ax.spines[["top", "right"]].set_visible(False)
 
-        # optional zoomed insets near the upper bound, placed in the empty gaps between clusters
+        # optional zoomed insets, each placed in an empty gap next to its own cluster
         spans.sort()
-        gaps = [(spans[i][1], spans[i + 1][0]) for i in range(len(spans) - 1)]
-        for k, (w, bound, vals, frac) in enumerate(inset_list):
-            lo = bound - inset_span * w
-            if k < len(gaps):
-                g0, g1 = gaps[k]
-                pad = 0.12 * (g1 - g0)
+        position = {w: i for i, (_, _, w) in enumerate(spans)}
+        # gap i lies between clusters i and i+1
+        free_gaps = {i: (spans[i][1], spans[i + 1][0]) for i in range(len(spans) - 1)
+                     if spans[i + 1][0] > spans[i][1]}
+        # prefer gap to the right of the cluster, then the one to its left
+        inset_list.sort(key=lambda item: position[item[0]], reverse=True)
+        n_fallback = 0
+        for w, bound, vals, frac in inset_list:
+            i = position[w]
+            gap = free_gaps.pop(i, None) or free_gaps.pop(i - 1, None)
+            if gap is not None:
+                g0, g1 = gap
+                span = 0.76 * (g1 - g0) if inset_span is None else inset_span
                 # x in data coords, y in axes fraction
-                iax = ax.inset_axes([g0 + pad, 0.40, (g1 - g0) - 2 * pad, 0.52],
+                iax = ax.inset_axes([(g0 + g1 - span) / 2, 0.40, span, 0.52],
                                     transform=ax.get_xaxis_transform())
-            else:
-                iax = ax.inset_axes([0.30 + 0.32 * k, 0.40, 0.25, 0.52])
-            keep = vals >= lo
+            else:   # no free gap next to this cluster
+                x0, x1 = ax.get_xlim()
+                span_frac = 0.25 if inset_span is None else inset_span / (x1 - x0)
+                iax = ax.inset_axes([0.30 + 0.32 * n_fallback, 0.40, span_frac, 0.52])
+                n_fallback += 1
+
+            lo, hi = insets[(d, w)] or (bound - 6 * w, bound)
+            keep = (vals >= lo) & (vals <= hi)
             iax.bar(vals[keep], frac[keep], width=1.0, color=colors[w], linewidth=0)
-            iax.plot(bound, frac[vals == bound].sum(), "ko", markersize=3)
-            iax.set_xlim(lo - 0.5, bound + 0.5)
+            if lo <= bound <= hi:
+                # iax.plot(bound, frac[vals == bound].sum(), "ko", markersize=3)
+                iax.plot(bound, frac[vals == bound].sum(), "o", color=colors[w], markeredgecolor="black",
+                         markersize=4, clip_on=False)
+            iax.set_xlim(lo - 0.5, hi + 0.5)
+            iax.xaxis.set_major_locator(MaxNLocator(nbins=inset_nticks, steps=[1, 2, 5, 10], integer=True))
             iax.tick_params(labelsize=7)
             iax.set_yticks([])
             iax.set_title(f"width {w}", fontsize=8)
